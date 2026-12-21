@@ -1,14 +1,20 @@
-resource "aws_ecr_repository" "scok" {
-  name = "scok"
-  force_delete = true
+removed {
+  from = aws_ecr_repository.scok
 
+  lifecycle {
+    destroy = false
+  }
+}
+
+data "aws_ecr_repository" "scok" {
+  name = "scok"
+}
+
+data "aws_ecr_image" "scok" {
+  repository_name = data.aws_ecr_repository.scok.name
+  image_tag       = coalesce(var.image_tag, "deployed")
 }
 
 output "ecr_repository_url" {
-  value = aws_ecr_repository.scok.repository_url
-}
-
-import {
-  to = aws_ecr_repository.scok
-  id = "scok"
+  value = data.aws_ecr_repository.scok.repository_url
 }

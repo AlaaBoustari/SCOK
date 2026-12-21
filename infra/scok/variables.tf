@@ -19,6 +19,7 @@ variable "browser_origins" {
 }
 
 variable "image_tag" {
-  type    = string
-  default = "v1"
+  description = "An existing ECR tag for the first rollout. Later rebuilds use the deployed tag."
+  type        = string
+  default     = null
 }

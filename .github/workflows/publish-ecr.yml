@@ -1,9 +1,28 @@
-name: Publish image l ECR
+name: Release SCOK
 
-on: workflow_dispatch
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      publish_only:
+        description: Publish an image before creating the ECS service
+        type: boolean
+        default: false
+
+concurrency:
+  group: scok-release
+  cancel-in-progress: false
 
 permissions:
   contents: read
+
+env:
+  AWS_REGION: eu-west-1
+  ECR_REGISTRY: 156084119806.dkr.ecr.eu-west-1.amazonaws.com
+  ECR_REPOSITORY: scok
+  ECS_CLUSTER: scok
+  ECS_SERVICE: scok
 
 jobs:
   publish:
@@ -14,7 +33,6 @@ jobs:
       id-token: write
 
     env:
-      ECR_REGISTRY: 156084119806.dkr.ecr.eu-west-1.amazonaws.com
       IMAGE: "156084119806.dkr.ecr.eu-west-1.amazonaws.com/scok:${{ github.sha }}"
 
     steps:
@@ -38,11 +56,82 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v6.3.1
         with:
           role-to-assume: ${{ vars.AWS_ECR_PUBLISH_ROLE_ARN }}
-          aws-region: eu-west-1
+          aws-region: ${{ env.AWS_REGION }}
 
       - name: Log in to ECR and push the image
         shell: bash
         run: |
-          aws ecr get-login-password --region eu-west-1 |
-          docker login --username AWS --password-stdin "$ECR_REGISTRY"
+          aws ecr get-login-password |
+            docker login --username AWS --password-stdin "$ECR_REGISTRY"
           docker push "$IMAGE"
+
+  deploy:
+    needs: publish
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish_only
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Get deployment credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::156084119806:role/scok-github-ecs-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Find the running task definition and published image
+        id: release
+        shell: bash
+        run: |
+          task_definition=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[?status==`ACTIVE`].taskDefinition | [0]' --output text)
+          if [[ "$task_definition" != arn:* ]]; then
+            echo '::error::Create the SCOK ECS service before deploying an app update.'
+            exit 1
+          fi
+
+          digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)
+          if [[ "$digest" != sha256:* ]]; then
+            echo '::error::The image published by this run has no digest.'
+            exit 1
+          fi
+
+          echo "task-definition=$task_definition" >> "$GITHUB_OUTPUT"
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Set the new image in the task definition
+        id: task
+        uses: aws-actions/amazon-ecs-render-task-definition@8d79160660ad39c402a16e5fc7cd2a32e8f7d6b7 # v1
+        with:
+          task-definition-arn: ${{ steps.release.outputs.task-definition }}
+          container-name: scok-main
+          image: ${{ steps.release.outputs.image }}
+
+      - name: Deploy and wait for ECS
+        id: deploy
+        uses: aws-actions/amazon-ecs-deploy-task-definition@a00d4d57ac0de1a99b39fe469f3d898d38717c2b # v2
+        with:
+          task-definition: ${{ steps.task.outputs.task-definition }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          service: ${{ env.ECS_SERVICE }}
+          wait-for-service-stability: true
+
+      - name: Mark the healthy image as deployed
+        env:
+          TASK_DEFINITION: ${{ steps.deploy.outputs.task-definition-arn }}
+          IMAGE: ${{ steps.release.outputs.image }}
+        shell: bash
+        run: |
+          running_revision=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].deployments[?status==`PRIMARY` && rolloutState==`COMPLETED` && runningCount > `0`].taskDefinition | [0]' \
+            --output text)
+          if [[ -z "$TASK_DEFINITION" || "$running_revision" != "$TASK_DEFINITION" ]]; then
+            echo '::error::ECS did not finish deploying the requested revision.'
+            exit 1
+          fi
+
+          aws ecr get-login-password |
+            docker login --username AWS --password-stdin "$ECR_REGISTRY"
+          docker buildx imagetools create --prefer-index=false --tag "$ECR_REGISTRY/$ECR_REPOSITORY:deployed" "$IMAGE"

@@ -26,6 +26,7 @@ resource "aws_ecs_task_definition" "scok" {
   family                   = "scok"
   requires_compatibilities = ["EC2"]
   network_mode             = "bridge"
+  skip_destroy             = true
 
   cpu    = "1024"
   memory = "1536"
@@ -41,7 +42,7 @@ resource "aws_ecs_task_definition" "scok" {
   container_definitions = jsonencode([
     {
       name      = "scok-main"
-      image     = "${aws_ecr_repository.scok.repository_url}:${var.image_tag}"
+      image     = "${data.aws_ecr_repository.scok.repository_url}@${data.aws_ecr_image.scok.id}"
       essential = true
 
       portMappings = [{

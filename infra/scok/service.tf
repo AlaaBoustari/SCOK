@@ -8,6 +8,15 @@ resource "aws_ecs_service" "scok" {
   deployment_maximum_percent         = 100
   health_check_grace_period_seconds  = 90
 
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
   capacity_provider_strategy {
     capacity_provider = aws_ecs_capacity_provider.ec2.name
     weight            = 1
